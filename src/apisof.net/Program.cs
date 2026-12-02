@@ -11,6 +11,7 @@ builder.Services.AddOptions<ApisOfDotNetOptions>()
 
 builder.Services.AddRazorPages();
 builder.Services.AddServerSideBlazor();
+builder.Services.AddHttpContextAccessor();
 builder.Services.AddControllers();
 builder.Services.AddHotKeys2();
 builder.Services.AddSingleton<BlobStorageService>();
