@@ -4,14 +4,16 @@ public readonly struct ApiDeclarationModel : IEquatable<ApiDeclarationModel>
 {
     private readonly ApiModel _api;
     private readonly int _offset;
+    private readonly int _markupOffset;
 
-    internal ApiDeclarationModel(ApiModel api, int offset)
+    internal ApiDeclarationModel(ApiModel api, int offset, int markupOffset)
     {
         ThrowIfDefault(api);
         ThrowIfBlobOffsetOutOfRange(offset, api.Catalog);
 
         _api = api;
         _offset = offset;
+        _markupOffset = markupOffset;
     }
 
     public ApiCatalogModel Catalog => _api.Catalog;
@@ -52,12 +54,70 @@ public readonly struct ApiDeclarationModel : IEquatable<ApiDeclarationModel>
         }
     }
 
-    public int MarkupId => ApiCatalogSchema.ApiDeclarationStructure.SyntaxOffset.Read(_api.Catalog, _offset);
+    public int MarkupId => _markupOffset;
 
     public Markup GetMyMarkup()
     {
-        var markupOffset = ApiCatalogSchema.ApiDeclarationStructure.SyntaxOffset.Read(_api.Catalog, _offset);
-        return _api.Catalog.GetMarkup(markupOffset);
+        return _api.Catalog.GetMarkup(MarkupId);
+    }
+
+    internal static bool TryReadInlineSyntax(ApiCatalogModel catalog, int offset, out int end)
+    {
+        end = offset;
+        var blob = catalog.BlobHeap;
+        if (offset < 0 || offset > blob.Length - sizeof(int))
+            return false;
+
+        var count = blob.ReadInt32(offset);
+        var cursor = offset + sizeof(int);
+        if (count < 0 || count > blob.Length - cursor)
+            return false;
+
+        for (var i = 0; i < count; i++)
+        {
+            if (cursor >= blob.Length)
+                return false;
+
+            var kind = (MarkupTokenKind)blob[cursor++];
+            if (!Enum.IsDefined(kind))
+                return false;
+
+            var hasText = kind.GetTokenText() is null;
+            var fieldBytes = (hasText ? sizeof(int) : 0) +
+                             (kind == MarkupTokenKind.ReferenceToken ? sizeof(int) : 0);
+            if (cursor > blob.Length - fieldBytes)
+                return false;
+
+            if (hasText)
+            {
+                var textOffset = blob.ReadInt32(cursor);
+                if (textOffset < 0 || textOffset > catalog.StringHeap.Length - sizeof(int))
+                    return false;
+
+                var length = catalog.StringHeap.ReadInt32(textOffset);
+                if (length < 0 || length > catalog.StringHeap.Length - textOffset - sizeof(int))
+                    return false;
+            }
+
+            if (kind == MarkupTokenKind.ReferenceToken)
+            {
+                var apiOffset = blob.ReadInt32(cursor + sizeof(int));
+                if (apiOffset >= 0 &&
+                    (apiOffset >= catalog.ApiTable.Length || apiOffset % ApiCatalogSchema.ApiRow.Size != 0))
+                {
+                    return false;
+                }
+            }
+
+            cursor += fieldBytes;
+        }
+
+        // The faulty writer appended a pointer back to the inline token stream.
+        if (cursor > blob.Length - sizeof(int) || blob.ReadInt32(cursor) != offset)
+            return false;
+
+        end = cursor + sizeof(int);
+        return true;
     }
 
     public Markup GetMarkup()

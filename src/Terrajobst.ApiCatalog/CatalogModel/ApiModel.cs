@@ -43,8 +43,7 @@ public readonly struct ApiModel : IEquatable<ApiModel>, IComparable<ApiModel>
     {
         get
         {
-            var enumerator = ApiCatalogSchema.ApiRow.Declarations.Read(_catalog, _offset);
-            return new DeclarationEnumerator(_offset, enumerator);
+            return new DeclarationEnumerator(this);
         }
     }
 
@@ -381,13 +380,28 @@ public readonly struct ApiModel : IEquatable<ApiModel>, IComparable<ApiModel>
 
     public struct DeclarationEnumerator : IEnumerable<ApiDeclarationModel>, IEnumerator<ApiDeclarationModel>
     {
-        private readonly int _apiOffset;
-        private ApiCatalogSchema.ArrayOfStructuresEnumerator<ApiCatalogSchema.ApiDeclarationLayout> _enumerator;
+        private readonly ApiModel _api;
+        private int _remaining;
+        private int _nextOffset;
+        private ApiDeclarationModel _current;
 
-        internal DeclarationEnumerator(int apiOffset, ApiCatalogSchema.ArrayOfStructuresEnumerator<ApiCatalogSchema.ApiDeclarationLayout> enumerator)
+        internal DeclarationEnumerator(ApiModel api)
         {
-            _apiOffset = apiOffset;
-            _enumerator = enumerator;
+            _api = api;
+
+            var catalog = api.Catalog;
+            var arrayOffset = catalog.ApiTable.ReadInt32(api.Id + ApiCatalogSchema.ApiRow.Declarations.Start);
+            if (arrayOffset >= 0)
+            {
+                var blob = catalog.BlobHeap;
+                if (arrayOffset > blob.Length - sizeof(int))
+                    throw new InvalidDataException($"Declaration data extends past the blob heap at offset {arrayOffset}.");
+
+                _remaining = blob.ReadInt32(arrayOffset);
+                _nextOffset = arrayOffset + sizeof(int);
+                if (_remaining < 0 || _remaining > (blob.Length - _nextOffset) / ApiCatalogSchema.ApiDeclarationStructure.Size)
+                    throw new InvalidDataException($"Invalid declaration count at blob offset {arrayOffset}.");
+            }
         }
 
         IEnumerator<ApiDeclarationModel> IEnumerable<ApiDeclarationModel>.GetEnumerator()
@@ -402,7 +416,34 @@ public readonly struct ApiModel : IEquatable<ApiModel>, IComparable<ApiModel>
 
         public bool MoveNext()
         {
-            return _enumerator.MoveNext();
+            if (_remaining == 0)
+                return false;
+
+            var catalog = _api.Catalog;
+            var blob = catalog.BlobHeap;
+            var declarationOffset = _nextOffset;
+            if (declarationOffset > blob.Length - ApiCatalogSchema.ApiDeclarationStructure.Size)
+                throw new InvalidDataException($"Declaration data extends past the blob heap at offset {declarationOffset}.");
+
+            var assemblyOffset = blob.ReadInt32(declarationOffset);
+            if (assemblyOffset < 0 || assemblyOffset >= catalog.AssemblyTable.Length ||
+                assemblyOffset % ApiCatalogSchema.AssemblyRow.Size != 0)
+            {
+                throw new InvalidDataException($"Invalid declaration assembly offset {assemblyOffset}.");
+            }
+
+            var syntaxField = declarationOffset + ApiCatalogSchema.ApiDeclarationStructure.SyntaxOffset.Start;
+            var syntaxOffset = blob.ReadInt32(syntaxField);
+            _nextOffset = syntaxField + sizeof(int);
+            if (ApiDeclarationModel.TryReadInlineSyntax(catalog, syntaxField, out var end))
+            {
+                syntaxOffset = syntaxField;
+                _nextOffset = end;
+            }
+
+            _current = new ApiDeclarationModel(_api, declarationOffset, syntaxOffset);
+            _remaining--;
+            return true;
         }
 
         void IEnumerator.Reset()
@@ -419,9 +460,7 @@ public readonly struct ApiModel : IEquatable<ApiModel>, IComparable<ApiModel>
         {
             get
             {
-                var declarationOffset = _enumerator.Current;
-                var api = new ApiModel(_enumerator.Catalog, _apiOffset);
-                return new ApiDeclarationModel(api, declarationOffset);
+                return _current;
             }
         }
 
