@@ -16,4 +16,7 @@
       <PackageReference Include="Serilog.AspNetCore" />
       <PackageReference Include="Serilog.Sinks.File" />
     </ItemGroup>
+    <ItemGroup>
+      <InternalsVisibleTo Include="Terrajobst.ApiCatalog.Tests" />
+    </ItemGroup>
 </Project>

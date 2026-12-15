@@ -1,4 +1,5 @@
 ﻿using System.IO.Compression;
+using System.Security.Cryptography;
 using ApisOfDotNet.Shared;
 using Azure.Storage.Blobs;
 using Terrajobst.ApiCatalog;
@@ -12,17 +13,29 @@ public sealed class CatalogService
     private readonly BlobStorageService _blobStorageService;
     private readonly IWebHostEnvironment _environment;
     private readonly ILogger<CatalogService> _logger;
+    private readonly string _cacheDirectory;
+    private readonly SemaphoreSlim _reloadGate = new(1, 1);
 
     private readonly BlobSource<ApiCatalogModel> _catalogBlobSource;
     private readonly BlobSource<SuffixTree> _suffixTreeBlobSource;
     private readonly BlobSource<CatalogJobInfo> _catalogJobBlobSource;
     private readonly BlobSource<DesignNoteDatabase> _designNotesBlobSource;
     private readonly BlobSource<FeatureUsageData> _usageBlobSource;
-    private CatalogData _data = CatalogData.Empty;
+    private volatile CatalogData _data = CatalogData.Empty;
 
     public CatalogService(BlobStorageService blobStorageService,
                           IWebHostEnvironment environment,
                           ILogger<CatalogService> logger)
+        : this(blobStorageService, environment, logger,
+               Environment.GetEnvironmentVariable("APISOFDOTNET_INDEX_PATH") ??
+               Path.GetDirectoryName(typeof(CatalogService).Assembly.Location)!)
+    {
+    }
+
+    internal CatalogService(BlobStorageService blobStorageService,
+                            IWebHostEnvironment environment,
+                            ILogger<CatalogService> logger,
+                            string cacheDirectory)
     {
         ThrowIfNull(blobStorageService);
         ThrowIfNull(environment);
@@ -31,6 +44,7 @@ public sealed class CatalogService
         _blobStorageService = blobStorageService;
         _environment = environment;
         _logger = logger;
+        _cacheDirectory = cacheDirectory;
 
         _catalogBlobSource = CreateBlobSource("catalog", "apicatalog.dat", ApiCatalogModel.LoadAsync);
         _suffixTreeBlobSource = CreateBlobSource("catalog", "suffixtree.dat.deflate", SuffixTree.LoadDeflate);
@@ -41,18 +55,18 @@ public sealed class CatalogService
 
     public async Task InvalidateAsync()
     {
-        var invalidateCachedDownload = !_environment.IsDevelopment();
-        var catalogTask = _catalogBlobSource.DownloadAsync(invalidateCachedDownload);
-        var suffixTreeTask = _suffixTreeBlobSource.DownloadAsync(invalidateCachedDownload);
-        var jobInfoTask = _catalogJobBlobSource.DownloadAsync(invalidateCachedDownload);
-        var usageDataTask = DownloadWithFallbackAsync(_usageBlobSource, FeatureUsageData.Empty, invalidateCachedDownload);
-        var designNotesTask = DownloadWithFallbackAsync(_designNotesBlobSource, DesignNoteDatabase.Empty, invalidateCachedDownload);
-        await Task.WhenAll(catalogTask,
-                           suffixTreeTask,
-                           jobInfoTask,
-                           usageDataTask,
-                           designNotesTask);
-        _data = new CatalogData(catalogTask.Result, suffixTreeTask.Result, jobInfoTask.Result, usageDataTask.Result, designNotesTask.Result);
+        await ReloadAsync(async () =>
+        {
+            var invalidateCachedDownload = !_environment.IsDevelopment();
+            var jobInfo = await _catalogJobBlobSource.DownloadAsync(invalidateCachedDownload);
+            ValidateGeneration(jobInfo, expectedGenerationId: null, allowLegacy: true);
+            var catalogTask = _catalogBlobSource.DownloadAsync(invalidateCachedDownload, jobInfo.CatalogSha256);
+            var suffixTreeTask = _suffixTreeBlobSource.DownloadAsync(invalidateCachedDownload, jobInfo.SuffixTreeSha256);
+            var usageDataTask = DownloadWithFallbackAsync(_usageBlobSource, FeatureUsageData.Empty, invalidateCachedDownload);
+            var designNotesTask = DownloadWithFallbackAsync(_designNotesBlobSource, DesignNoteDatabase.Empty, invalidateCachedDownload);
+            await Task.WhenAll(catalogTask, suffixTreeTask, usageDataTask, designNotesTask);
+            _data = new CatalogData(catalogTask.Result, suffixTreeTask.Result, jobInfo, usageDataTask.Result, designNotesTask.Result);
+        }, CancellationToken.None);
     }
 
     private async Task<T> DownloadWithFallbackAsync<T>(BlobSource<T> source, T fallback, bool invalidateCachedDownload)
@@ -68,29 +82,29 @@ public sealed class CatalogService
         }
     }
 
-    public async void InvalidateCatalog()
+    public Task InvalidateCatalog()
     {
-        await ReloadCatalogAsync();
+        return InvalidateCatalogAsync(null, CancellationToken.None);
     }
 
-    public async void InvalidateDesignNotes()
+    public Task InvalidateDesignNotes()
     {
-        await ReloadDesignNotesAsync();
+        return ReloadAsync(ReloadDesignNotesAsync, CancellationToken.None);
     }
 
-    public async void InvalidateUsageData()
+    public Task InvalidateUsageData()
     {
-        await ReloadUsageDataAsync();
+        return ReloadAsync(ReloadUsageDataAsync, CancellationToken.None);
     }
 
     private BlobSource<T> CreateBlobSource<T>(string containerName, string blobName, Func<string, T> loader)
     {
-        return new BlobSource<T>(_logger, _blobStorageService, containerName, blobName, s => Task.FromResult(loader(s)));
+        return CreateBlobSource(containerName, blobName, s => Task.FromResult(loader(s)));
     }
 
     private BlobSource<T> CreateBlobSource<T>(string containerName, string blobName, Func<string, Task<T>> loader)
     {
-        return new BlobSource<T>(_logger, _blobStorageService, containerName, blobName, loader);
+        return new BlobSource<T>(_logger, _blobStorageService, containerName, blobName, _cacheDirectory, loader);
     }
 
     public ApiCatalogModel Catalog => _data.Catalog;
@@ -107,9 +121,10 @@ public sealed class CatalogService
     {
         // TODO: Ideally, we'd limit the search results from inside, rather than ToArray()-ing and then limiting.
         // TODO: We should include positions.
-        return _data.SuffixTree.Lookup(query)
+        var data = _data;
+        return data.SuffixTree.Lookup(query)
             .ToArray()
-            .Select(t => _data.Catalog.GetApiById(t.Value))
+            .Select(t => data.Catalog.GetApiById(t.Value))
             .Distinct()
             .Take(200);
     }
@@ -117,25 +132,25 @@ public sealed class CatalogService
     private abstract class BlobSource
     {
         protected BlobSource(string containerName,
-                             string blobName)
+                             string blobName,
+                             string cacheDirectory)
         {
             ThrowIfNullOrEmpty(containerName);
             ThrowIfNullOrEmpty(blobName);
 
             ContainerName = containerName;
             BlobName = blobName;
+            CacheDirectory = cacheDirectory;
         }
 
         public string ContainerName { get; }
 
         public string BlobName { get; }
+        private string CacheDirectory { get; }
 
         protected string GetLocalPath()
         {
-            var environmentPath = Environment.GetEnvironmentVariable("APISOFDOTNET_INDEX_PATH");
-            var applicationPath = Path.GetDirectoryName(GetType().Assembly.Location)!;
-            var directory = environmentPath ?? applicationPath;
-            return Path.Combine(directory, BlobName);
+            return Path.Combine(CacheDirectory, Path.GetFileName(BlobName));
         }
     }
 
@@ -149,8 +164,9 @@ public sealed class CatalogService
                           BlobStorageService blobStorageService,
                           string containerName,
                           string blobName,
+                          string cacheDirectory,
                           Func<string, Task<T>> loader)
-            : base(containerName, blobName)
+            : base(containerName, blobName, cacheDirectory)
         {
             ThrowIfNull(logger);
             ThrowIfNull(blobStorageService);
@@ -161,31 +177,44 @@ public sealed class CatalogService
             _loader = loader;
         }
 
-        public async Task<T> DownloadAsync(bool invalidateCachedDownload)
+        public async Task<T> DownloadAsync(bool invalidateCachedDownload,
+                                           string? expectedSha256 = null,
+                                           CancellationToken cancellationToken = default)
         {
             var localPath = GetLocalPath();
-
-            if (!invalidateCachedDownload && File.Exists(localPath))
+            Directory.CreateDirectory(Path.GetDirectoryName(localPath)!);
+            var download = invalidateCachedDownload || !File.Exists(localPath);
+            var loadPath = download ? localPath + "." + Guid.NewGuid().ToString("N") + ".tmp" : localPath;
+            try
             {
-                _logger.LogInformation($"Found {BlobName}. Skipping download.");
-            }
-            else
-            {
-                _logger.LogInformation($"Downloading {BlobName}...");
-
-                await Task.Run(() =>
+                if (download)
                 {
+                    _logger.LogInformation("Downloading {BlobName}...", BlobName);
                     var blobClient = _blobStorageService.GetBlobClient(ContainerName, BlobName);
-                    return blobClient.DownloadToAsync(localPath);
-                });
+                    await blobClient.DownloadToAsync(loadPath, cancellationToken);
+                }
 
-                _logger.LogInformation($"Downloading {BlobName} complete.");
+                if (expectedSha256 is not null)
+                {
+                    await using var stream = File.OpenRead(loadPath);
+                    var hash = Convert.ToHexString(await SHA256.HashDataAsync(stream, cancellationToken));
+                    if (!string.Equals(hash, expectedSha256, StringComparison.OrdinalIgnoreCase))
+                        throw new InvalidDataException($"{BlobName} does not match the requested generation.");
+                }
+
+                var result = await Task.Run(() => _loader(loadPath), cancellationToken);
+                cancellationToken.ThrowIfCancellationRequested();
+                if (download)
+                    File.Move(loadPath, localPath, overwrite: true);
+
+                _logger.LogInformation("Loaded {BlobName}.", BlobName);
+                return result;
             }
-
-            var result = await Task.Run(() => _loader(localPath));
-            _logger.LogInformation($"Loaded {BlobName}.");
-
-            return result;
+            finally
+            {
+                if (download && File.Exists(loadPath))
+                    File.Delete(loadPath);
+            }
         }
     }
 
@@ -261,15 +290,76 @@ public sealed class CatalogService
         }
     }
 
-    private async Task ReloadCatalogAsync()
+    internal async Task<CatalogJobInfo> InvalidateCatalogAsync(string? generationId, CancellationToken cancellationToken)
     {
-        _logger.LogInformation("Reloading catalog...");
+        CatalogJobInfo? activatedJob = null;
+        await ReloadAsync(async () =>
+        {
+            if (generationId is not null && _data.JobInfo.GenerationId == generationId)
+            {
+                activatedJob = _data.JobInfo;
+                return;
+            }
 
-        const bool invalidateCachedDownload = true;
-        var catalog = await _catalogBlobSource.DownloadAsync(invalidateCachedDownload);
-        var suffixTree = await _suffixTreeBlobSource.DownloadAsync(invalidateCachedDownload);
-        var jobInfo = await _catalogJobBlobSource.DownloadAsync(invalidateCachedDownload);
-        _data = _data.WithCatalog(catalog, suffixTree, jobInfo);
+            var source = generationId is null
+                ? _catalogJobBlobSource
+                : CreateBlobSource("catalog", $"generations/{generationId}/job.json", CatalogJobInfo.Load);
+            var jobInfo = await source.DownloadAsync(true, cancellationToken: cancellationToken);
+            ValidateGeneration(jobInfo, generationId);
+            if (jobInfo.GenerationId != _data.JobInfo.GenerationId && jobInfo.Date < _data.JobInfo.Date)
+                throw new InvalidDataException("Refusing to activate an older catalog generation.");
+
+            var catalog = await _catalogBlobSource.DownloadAsync(true, jobInfo.CatalogSha256, cancellationToken);
+            var suffixTree = await _suffixTreeBlobSource.DownloadAsync(true, jobInfo.SuffixTreeSha256, cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            _data = _data.WithCatalog(catalog, suffixTree, jobInfo);
+            activatedJob = jobInfo;
+            _logger.LogInformation("Activated catalog generation {GenerationId}.", jobInfo.GenerationId);
+        }, cancellationToken);
+        return activatedJob!;
+    }
+
+    private void ValidateGeneration(CatalogJobInfo jobInfo, string? expectedGenerationId, bool allowLegacy = false)
+    {
+        if (expectedGenerationId is not null && jobInfo.GenerationId != expectedGenerationId)
+            throw new InvalidDataException("Completion metadata identifies a different catalog generation.");
+
+        if (allowLegacy && jobInfo.GenerationId is null && expectedGenerationId is null)
+        {
+            _logger.LogWarning("Loading legacy catalog metadata without a verifiable generation ID.");
+            return;
+        }
+
+        if (!jobInfo.Success ||
+            !Guid.TryParseExact(jobInfo.GenerationId, "N", out _) ||
+            !IsSha256(jobInfo.CatalogSha256) ||
+            !IsSha256(jobInfo.SuffixTreeSha256))
+        {
+            throw new InvalidDataException("Catalog generation completion metadata is incomplete or unsuccessful.");
+        }
+    }
+
+    private static bool IsSha256(string? value)
+    {
+        return value is { Length: 64 } && value.All(Uri.IsHexDigit);
+    }
+
+    private async Task ReloadAsync(Func<Task> reload, CancellationToken cancellationToken)
+    {
+        await _reloadGate.WaitAsync(cancellationToken);
+        try
+        {
+            await reload();
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to reload catalog data. The previous active snapshot is retained.");
+            throw;
+        }
+        finally
+        {
+            _reloadGate.Release();
+        }
     }
 
     private async Task ReloadDesignNotesAsync()

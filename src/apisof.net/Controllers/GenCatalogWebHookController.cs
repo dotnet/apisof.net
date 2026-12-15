@@ -31,7 +31,7 @@ public sealed class WebHookController : Controller
     }
 
     [HttpPost]
-    public async Task<IActionResult> Post(string subject)
+    public async Task<IActionResult> Post(string subject, string? generationId = null)
     {
         string secret;
         using (var reader = new StreamReader(Request.Body))
@@ -53,17 +53,36 @@ public sealed class WebHookController : Controller
         else
             _logger.LogInformation($"Received blob change for {wellKnownBlob} ('{subject}')");
 
-        switch (wellKnownBlob)
+        if (generationId is not null &&
+            (wellKnownBlob != WellKnownBlob.ApiCatalog || !Guid.TryParseExact(generationId, "N", out _)))
         {
-            case WellKnownBlob.ApiCatalog:
-                _catalogService.InvalidateCatalog();
-                break;
-            case WellKnownBlob.DesignNotes:
-                _catalogService.InvalidateDesignNotes();
-                break;
-            case WellKnownBlob.UsageData:
-                _catalogService.InvalidateUsageData();
-                break;
+            _logger.LogWarning("Received an invalid generation ID or subject.");
+            return BadRequest();
+        }
+
+        try
+        {
+            switch (wellKnownBlob)
+            {
+                case WellKnownBlob.ApiCatalog:
+                    var job = await _catalogService.InvalidateCatalogAsync(generationId, HttpContext.RequestAborted);
+                    if (job.GenerationId is not null)
+                        Response.Headers["X-ApiCatalog-Generation"] = job.GenerationId;
+                    break;
+                case WellKnownBlob.DesignNotes:
+                    await _catalogService.InvalidateDesignNotes();
+                    break;
+                case WellKnownBlob.UsageData:
+                    await _catalogService.InvalidateUsageData();
+                    break;
+                default:
+                    return BadRequest();
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Refresh failed for {Subject}, generation {GenerationId}.", subject, generationId);
+            return StatusCode(StatusCodes.Status503ServiceUnavailable);
         }
 
         return Ok();

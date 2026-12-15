@@ -12,6 +12,7 @@ public sealed class ApisOfDotNetStore
     private readonly IHostEnvironment _hostEnvironment;
     private readonly IOptions<ApisOfDotNetStoreOptions> _options;
     private readonly ILogger<ApisOfDotNetStore> _logger;
+    private readonly BlobServiceClient? _serviceClient;
 
     private const string BlobMetadataKeyIndexTimestamp = "IndexTimestamp";
 
@@ -27,8 +28,20 @@ public sealed class ApisOfDotNetStore
         _logger = logger;
     }
 
+    internal ApisOfDotNetStore(IHostEnvironment hostEnvironment,
+                              IOptions<ApisOfDotNetStoreOptions> options,
+                              ILogger<ApisOfDotNetStore> logger,
+                              BlobServiceClient serviceClient)
+        : this(hostEnvironment, options, logger)
+    {
+        _serviceClient = serviceClient;
+    }
+
     private BlobClient GetBlobClient(string blobContainer, string blobName)
     {
+        if (_serviceClient is not null)
+            return _serviceClient.GetBlobContainerClient(blobContainer).GetBlobClient(blobName);
+
         var serviceUri = new Uri(_options.Value.AzureStorageServiceUrl);
 #if DEBUG
         TokenCredential credential = new DefaultAzureCredential();
@@ -42,6 +55,9 @@ public sealed class ApisOfDotNetStore
 
     private BlobContainerClient GetBlobContainerClient(string blobContainer)
     {
+        if (_serviceClient is not null)
+            return _serviceClient.GetBlobContainerClient(blobContainer);
+
         var serviceUri = new Uri(_options.Value.AzureStorageServiceUrl);
 #if DEBUG
         TokenCredential credential = new DefaultAzureCredential();
