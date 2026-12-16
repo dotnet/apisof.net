@@ -40,6 +40,7 @@ public static class DiffExtensions
         try
         {
             markupId = declaration.MarkupId;
+            _ = declaration.GetMyMarkup();
             return true;
         }
         catch (ArgumentOutOfRangeException)

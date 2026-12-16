@@ -136,6 +136,7 @@ public sealed class DiffWriter
         try
         {
             markupId = declaration.MarkupId;
+            _ = declaration.GetMyMarkup();
             return true;
         }
         catch (ArgumentOutOfRangeException)
