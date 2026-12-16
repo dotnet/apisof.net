@@ -14,48 +14,24 @@ public sealed class SupportedTargetPlatformVersion
 
     public Version Version { get; }
 
-    public static IReadOnlyList<SupportedTargetPlatformVersion> Load(string path)
+    public static IReadOnlyList<SupportedTargetPlatformVersion> Load(string path, DumpPackDiagnostics diagnostics)
     {
-        var result = new List<SupportedTargetPlatformVersion>();
+        return MSBuildMetadata.Load(path, diagnostics, loadFrameworkReferences: false).PlatformVersions.ToArray();
+    }
 
-        var files = Directory.GetFiles(path, "*", SearchOption.AllDirectories);
-        foreach (var file in files)
+    internal static void Read(XDocument document, List<SupportedTargetPlatformVersion> result)
+    {
+        const string elementSuffix = "SdkSupportedTargetPlatformVersion";
+        foreach (var e in document.Descendants().Where(e => e.Name.LocalName.EndsWith(elementSuffix)))
         {
-            var extension = Path.GetExtension(file);
-            var hasMSBuildExtension = string.Equals(extension, ".props", StringComparison.OrdinalIgnoreCase) ||
-                                      string.Equals(extension, ".targets", StringComparison.OrdinalIgnoreCase);
-
-            if (!hasMSBuildExtension)
+            var platformName = e.Name.LocalName.Replace(elementSuffix, string.Empty);
+            var platformVersionText = e.Attribute("Include")?.Value;
+            if (string.IsNullOrEmpty(platformName) ||
+                string.IsNullOrEmpty(platformVersionText) ||
+                !Version.TryParse(platformVersionText, out var platformVersion))
                 continue;
 
-            try
-            {
-                const string ElementSuffix = "SdkSupportedTargetPlatformVersion";
-
-                var document = XDocument.Load(file);
-                var elements = document.Descendants().Where(e => e.Name.LocalName.EndsWith(ElementSuffix));
-
-                foreach (var e in elements)
-                {
-                    var platformName = e.Name.LocalName.Replace(ElementSuffix, string.Empty);
-                    var platformVersionText = e.Attribute("Include")?.Value;
-
-                    if (string.IsNullOrEmpty(platformName) ||
-                        string.IsNullOrEmpty(platformVersionText) ||
-                        !Version.TryParse(platformVersionText, out var platformVersion))
-                        continue;
-
-                    var supportedPlatformVersion = new SupportedTargetPlatformVersion(platformName, platformVersion);
-                    result.Add(supportedPlatformVersion);
-                }
-            }
-            catch (Exception ex)
-            {
-                Console.WriteLine($"error: Can't read '{file}': {ex.Message}");
-            }
-
+            result.Add(new SupportedTargetPlatformVersion(platformName, platformVersion));
         }
-
-        return result.ToArray();
     }
 }

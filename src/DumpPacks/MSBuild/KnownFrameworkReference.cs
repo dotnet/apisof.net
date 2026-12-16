@@ -20,51 +20,24 @@ public sealed class KnownFrameworkReference
     public string TargetingPackName { get; }
     public NuGetVersion TargetingPackVersion { get; }
 
-    public static IReadOnlyList<KnownFrameworkReference> Load(string path)
+    public static IReadOnlyList<KnownFrameworkReference> Load(string path, DumpPackDiagnostics diagnostics)
     {
-        var result = new List<KnownFrameworkReference>();
+        return MSBuildMetadata.Load(path, diagnostics, loadPlatformVersions: false).FrameworkReferences.ToArray();
+    }
 
-        var files = Directory.GetFiles(path, "*", SearchOption.AllDirectories);
-        foreach (var file in files)
+    internal static void Read(XDocument document, List<KnownFrameworkReference> result)
+    {
+        foreach (var e in document.Descendants().Where(e => e.Name.LocalName == "KnownFrameworkReference"))
         {
-            var extension = Path.GetExtension(file);
-            var hasMSBuildExtension = string.Equals(extension, ".props", StringComparison.OrdinalIgnoreCase) ||
-                                      string.Equals(extension, ".targets", StringComparison.OrdinalIgnoreCase);
-
-            if (!hasMSBuildExtension)
+            var frameworkName = e.Attribute("Include")?.Value;
+            if (string.IsNullOrEmpty(frameworkName))
                 continue;
 
-            try
-            {
-                var document = XDocument.Load(file);
-                var elements = document.Descendants().Where(e => e.Name.LocalName == "KnownFrameworkReference");
+            var targetFramework = NuGetFramework.Parse(e.Attribute("TargetFramework")!.Value);
+            var targetingPackName = e.Attribute("TargetingPackName")!.Value;
+            var targetingPackVersion = NuGetVersion.Parse(e.Attribute("TargetingPackVersion")!.Value);
 
-                foreach (var e in elements)
-                {
-                    var frameworkName = e.Attribute("Include")?.Value;
-                    if (string.IsNullOrEmpty(frameworkName))
-                        continue;
-
-                    var targetFrameworkText = e.Attribute("TargetFramework")!.Value;
-                    var targetingPackName = e.Attribute("TargetingPackName")!.Value;
-                    var targetingPackVersionText = e.Attribute("TargetingPackVersion")!.Value;
-
-                    var targetFramework = NuGetFramework.Parse(targetFrameworkText);
-                    var targetingPackVersion = NuGetVersion.Parse(targetingPackVersionText);
-
-                    // NOTE: Don't strip platform and version because we want to know which version
-                    //       it's mean to apply to.
-
-                    var reference = new KnownFrameworkReference(frameworkName, targetFramework, targetingPackName, targetingPackVersion);
-                    result.Add(reference);
-                }
-            }
-            catch (Exception ex)
-            {
-                Console.WriteLine($"error: Can't read '{file}': {ex.Message}");
-            }
+            result.Add(new KnownFrameworkReference(frameworkName, targetFramework, targetingPackName, targetingPackVersion));
         }
-
-        return result.ToArray();
     }
 }

@@ -57,14 +57,14 @@ extends:
                   artifactName: apis-of-dotnet-drop
             steps:
               - checkout: self
-              - task: NuGetAuthenticate@1
-                displayName: "Authenticate with NuGet feeds"
               - task: UseDotNet@2
                 displayName: Use .NET 11 SDK
                 inputs:
                   packageType: sdk
                   version: 11.x
                   includePreviewVersions: false
+              - task: NuGetAuthenticate@1
+                displayName: "Authenticate with NuGet feeds"
               - script: |
                   cd src/apisof.net
                   dotnet clean
