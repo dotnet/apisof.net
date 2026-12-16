@@ -10,6 +10,11 @@ public sealed class BlobStorageService
 {
     private readonly BlobServiceClient _serviceClient;
 
+    internal BlobStorageService(BlobServiceClient serviceClient)
+    {
+        _serviceClient = serviceClient;
+    }
+
     public BlobStorageService(IOptions<ApisOfDotNetOptions> options)
     {
         ThrowIfNull(options);

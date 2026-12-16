@@ -20,4 +20,8 @@
     <ProjectReference Include="..\Terrajobst.ApiCatalog\Terrajobst.ApiCatalog.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="Terrajobst.ApiCatalog.Tests" />
+  </ItemGroup>
+
 </Project>

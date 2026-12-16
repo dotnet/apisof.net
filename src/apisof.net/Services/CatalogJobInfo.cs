@@ -23,12 +23,16 @@ public sealed class CatalogJobInfo
     public DateTimeOffset Date { get; }
     public bool Success { get; }
     public string DetailsUrl { get; }
+    public string? GenerationId { get; init; }
+    public string? CatalogSha256 { get; init; }
+    public string? SuffixTreeSha256 { get; init; }
 
     public static CatalogJobInfo Load(string path)
     {
         ThrowIfNullOrEmpty(path);
 
-        var stream = File.OpenRead(path);
-        return JsonSerializer.Deserialize<CatalogJobInfo>(stream) ?? Empty;
+        using var stream = File.OpenRead(path);
+        return JsonSerializer.Deserialize<CatalogJobInfo>(stream)
+               ?? throw new InvalidDataException("Catalog completion metadata is null.");
     }
 }

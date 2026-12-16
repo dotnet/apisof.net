@@ -1,5 +1,6 @@
 using System.IO.Compression;
 using System.Runtime;
+using System.Security.Cryptography;
 using System.Text.Json;
 using System.Xml.Linq;
 
@@ -72,20 +73,28 @@ internal sealed class Main : IConsoleMain
             GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
 
             await GenerateSuffixTreeAsync(catalogModelPath, suffixTreePath);
-            await _store.UploadApiCatalogAsync(catalogModelPath);
-            await _store.UploadSuffixTreeAsync(suffixTreePath);
 
             var catalogSize = new FileInfo(catalogModelPath).Length;
             var suffixTreeSize = new FileInfo(suffixTreePath).Length;
             _summaryTable.AppendBytes("Catalog Size", catalogSize);
             _summaryTable.AppendBytes("Suffix Tree Size", suffixTreeSize);
 
-            await PostToGenCatalogWebHook();
-            await UploadSummaryAsync(success: true);
+            await PublishAsync(catalogModelPath, suffixTreePath);
         }
         catch
         {
-            await UploadSummaryAsync(success: false);
+            try
+            {
+                await UploadSummaryAsync("last-attempt.json", new Job {
+                    Date = DateTimeOffset.UtcNow,
+                    Success = false,
+                    DetailsUrl = _gitHubActionsEnvironment.RunUrl
+                });
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"Failed to upload failure metadata: {ex}");
+            }
             throw;
         }
     }
@@ -322,24 +331,38 @@ internal sealed class Main : IConsoleMain
         builder.WriteSuffixTree(stream);
     }
 
-    private Task PostToGenCatalogWebHook()
+    internal async Task PublishAsync(string catalogModelPath, string suffixTreePath)
     {
-        return _webHook.InvokeAsync(ApisOfDotNetWebHookSubject.ApiCatalog);
-    }
+        await _store.UploadApiCatalogAsync(catalogModelPath);
+        await _store.UploadSuffixTreeAsync(suffixTreePath);
 
-    private async Task UploadSummaryAsync(bool success)
-    {
         var job = new Job {
             Date = DateTimeOffset.UtcNow,
-            Success = success,
-            DetailsUrl = _gitHubActionsEnvironment.RunUrl
+            Success = true,
+            DetailsUrl = _gitHubActionsEnvironment.RunUrl,
+            GenerationId = Guid.NewGuid().ToString("N"),
+            CatalogSha256 = await GetSha256Async(catalogModelPath),
+            SuffixTreeSha256 = await GetSha256Async(suffixTreePath + ".deflate")
         };
 
+        await UploadSummaryAsync($"generations/{job.GenerationId}/job.json", job);
+        await UploadSummaryAsync("job.json", job);
+        await _webHook.InvokeAsync(ApisOfDotNetWebHookSubject.ApiCatalog, job.GenerationId);
+    }
+
+    private static async Task<string> GetSha256Async(string path)
+    {
+        await using var stream = File.OpenRead(path);
+        return Convert.ToHexString(await SHA256.HashDataAsync(stream));
+    }
+
+    private async Task UploadSummaryAsync(string blobName, Job job)
+    {
         using var jobStream = new MemoryStream();
         await JsonSerializer.SerializeAsync(jobStream, job);
         jobStream.Position = 0;
 
-        await _store.UploadAsync("catalog", "job.json", jobStream);
+        await _store.UploadAsync("catalog", blobName, jobStream);
     }
 
     internal sealed class Job
@@ -347,5 +370,8 @@ internal sealed class Main : IConsoleMain
         public DateTimeOffset Date { get; set; }
         public bool Success { get; set; }
         public string? DetailsUrl { get; set; }
+        public string? GenerationId { get; set; }
+        public string? CatalogSha256 { get; set; }
+        public string? SuffixTreeSha256 { get; set; }
     }
 }

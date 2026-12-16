@@ -7,4 +7,9 @@ internal sealed class ApisOfDotNetWebHookFake : ApisOfDotNetWebHook
         Console.WriteLine($"Invoking web hook for {subject} suppressed for development.");
         return Task.CompletedTask;
     }
+
+    public override Task InvokeAsync(ApisOfDotNetWebHookSubject subject, string generationId)
+    {
+        return InvokeAsync(subject);
+    }
 }
