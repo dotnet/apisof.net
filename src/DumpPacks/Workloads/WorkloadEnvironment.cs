@@ -158,6 +158,9 @@ public sealed class WorkloadEnvironment
             {
                 if (!Packs.TryGetValue(packName, out var pack))
                 {
+                    if (packName.Contains(".Runtime.", StringComparison.OrdinalIgnoreCase))
+                        continue;
+
                     _diagnostics.Report(ErrorSeverity.Error, $"Can't resolve pack '{packName}' from '{workload.Name}'");
                     continue;
                 }

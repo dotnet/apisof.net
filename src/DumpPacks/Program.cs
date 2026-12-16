@@ -13,7 +13,8 @@ foreach (var (sdkDirectory, version) in GetSdkDirectories(dotnetRoot))
         SdkVersion = $".NET SDK {version}"
     };
 
-    var references = KnownFrameworkReference.Load(sdkDirectory, diagnostics);
+    var metadata = MSBuildMetadata.Load(sdkDirectory, diagnostics);
+    var references = metadata.FrameworkReferences;
 
     foreach (var frameworkGroup in references.GroupBy(f => f.TargetFramework)
                                              .OrderBy(g => g.Key.Framework)
@@ -38,8 +39,7 @@ foreach (var (sdkDirectory, version) in GetSdkDirectories(dotnetRoot))
         builtInManifest.FrameworkReferences.Add(frameworkReferenceContent);
     }
 
-    var supportedVersions = SupportedTargetPlatformVersion
-        .Load(sdkDirectory, diagnostics)
+    var supportedVersions = metadata.PlatformVersions
         .GroupBy(v => v.Platform)
         .Select(g => (g.Key, string.Join(", ", g.Select(v => v.Version).Distinct().Order())));
 
@@ -67,12 +67,14 @@ foreach (var versionDirectory in Directory.GetDirectories(manifestsRoot))
 
     var workloadManifest = new WorkloadPackManifest
     {
-        DotNetVersion = $"net{version.Major}.{version.Minor}"
+        DotNetVersion = $"net{version.Major}.{version.Minor}",
+        FeatureBand = versionText
     };
 
     var environment = await WorkloadEnvironment.LoadAsync(versionDirectory, diagnostics);
+    var flattenedPacks = environment.GetFlattenedPacks();
 
-    foreach (var (pack, workloads) in environment.GetFlattenedPacks())
+    foreach (var (pack, workloads) in flattenedPacks)
     {
         if (pack.Kind is not (PackKind.Library or PackKind.Framework))
             continue;
@@ -111,7 +113,7 @@ foreach (var versionDirectory in Directory.GetDirectories(manifestsRoot))
 
     var platformVersions = new Dictionary<string, SortedSet<Version>>(StringComparer.OrdinalIgnoreCase);
 
-    foreach (var (pack, workloads) in environment.GetFlattenedPacks())
+    foreach (var (pack, workloads) in flattenedPacks)
     {
         if (pack.Kind is not PackKind.Sdk)
             continue;

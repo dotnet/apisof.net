@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Xml.Linq;
 using NuGet.Frameworks;
 using NuGet.Packaging.Core;
@@ -31,6 +30,7 @@ public static class FrameworkDownloader
         var previewFeeds = new[] { latestNightly, nugetOrg };
         var previewPacksPath = Path.Join(packsPath, "preview");
         var previewStore = new NuGetStore(previewPacksPath, previewFeeds);
+        var extractor = new FrameworkPackExtractor();
 
         foreach (var framework in frameworks)
         {
@@ -133,15 +133,7 @@ public static class FrameworkDownloader
 
                     foreach (var packagedAssembly in packagedAssemblies)
                     {
-                        await using var packageStream = package.GetStream(packagedAssembly.Path);
-                        var extractedPath = Path.GetFullPath(Path.Join(extractedPackageDirectory, packagedAssembly.Path));
-                        var extractedDirectory = Path.GetDirectoryName(extractedPath);
-                        Debug.Assert(extractedDirectory is not null);
-                        Directory.CreateDirectory(extractedDirectory);
-                        await using var extractedStream = File.Create(extractedPath);
-                        await packageStream.CopyToAsync(extractedStream);
-
-                        extractedAssemblies.Add(new FrameworkManifestAssembly(extractedPath, packagedAssembly.Profiles));
+                        extractedAssemblies.Add(await extractor.ExtractAsync(package, extractedPackageDirectory, packagedAssembly));
                     }
 
                     var manifestPackage = new FrameworkManifestPackage(packageIdentity.Id, packageIdentity.Version.ToNormalizedString(), extractedAssemblies);
