@@ -52,7 +52,15 @@ public sealed class DiffWriter
             defRight = null;
 
         if (defLeft is null && defRight is null)
+        {
+            if (api.CanHaveChildren())
+            {
+                foreach (var child in api.Children.Order())
+                    await WriteToAsync(child, writer, indent);
+            }
+
             return;
+        }
 
         if (!api.ContainsDifferences(_left, _right, _diffOptions))
             return;
